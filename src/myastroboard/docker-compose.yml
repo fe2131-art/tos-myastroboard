@@ -1,0 +1,184 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # MyAstroBoard 1.9.4 is a self-hosted
+    # astronomy dashboard in one container on
+    # your TerraMaster NAS: a web UI at
+    # http://<NAS>:18993/ with SkyTonight
+    # deep-sky target calculations for your
+    # observing site, weather and observing
+    # condition analysis, moon, sun, eclipse,
+    # aurora and ISS information, an
+    # astrophotography catalog (Astrodex), an
+    # observation log, night planning,
+    # equipment profiles and a guided first-run
+    # setup wizard. Packaged unmodified from
+    # the upstream author's official Docker Hub
+    # image myastroboard/myastroboard:1.9.4,
+    # version-pinned for amd64 and arm64
+    # (verified from the Docker Hub API), not
+    # latest. One container with an embedded
+    # SQLite database; no external database or
+    # service is needed. Licence: AGPL-3.0
+    # (upstream LICENSE bundled verbatim as
+    # upstream-LICENSE.txt; corresponding
+    # source at github.com/myastroboard/
+    # myastroboard). MyAstroBoard is a
+    # trademark of its owner and the name is
+    # not used to endorse this package. The
+    # app needs about 1 GB of memory; the
+    # first SkyTonight calculation runs in the
+    # background after first start and can
+    # take a few minutes.
+    image: myastroboard/myastroboard:1.9.4
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # One mount: the whole app data folder is
+    # /app/data inside the container. It holds
+    # the SQLite database myastroboard.db
+    # (accounts, settings, locations, plans,
+    # logs; the session secret key is generated
+    # once and stored in it), uploaded
+    # pictures and attachments, caches and
+    # SkyTonight results, the application log,
+    # and on first start the generated
+    # initial-admin-password.txt (mode 600,
+    # see below). Privacy: observing locations
+    # are usually your home coordinates; treat
+    # them as personal data. Whoever can read
+    # this folder or its backups can read
+    # everything in it, and deleting the
+    # folder deletes it. Back the folder up
+    # as a whole.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/app/data
+    # Web UI and API share this one published
+    # port: http://<NAS>:18993/ (5000 inside
+    # the container). Plain HTTP.
+    # Authentication: no fixed or default
+    # credential is packaged. Upstream
+    # creates an admin account with a
+    # well-known initial password on first
+    # start, so the entrypoint below replaces
+    # it with a random password before the
+    # server ever listens. Read
+    # initial-admin-password.txt in the app
+    # data folder (DockerAppData/__APP_ID__
+    # in the TOS file manager), sign in as
+    # admin, change the password in My
+    # settings, Security, then delete that
+    # file: it stays valid until you change
+    # the password. There is no public
+    # sign-up afterwards; the administrator
+    # creates user and read-only accounts and
+    # can enable optional TOTP two-factor
+    # authentication. Keep port 18993 on a
+    # trusted LAN only; never expose it to
+    # the internet or forward it through your
+    # router.
+    ports:
+      - "18993:5000"
+    # DATA_DIR keeps every write inside the
+    # app data folder. HOME is the image's
+    # appuser home, as in the upstream
+    # entrypoint. WEB_CONCURRENCY=1 keeps one
+    # worker process (about 215 MB) so the
+    # package fits small NAS models; upstream
+    # would otherwise pick two on larger
+    # hosts. No SMTP, push, MQTT or other
+    # external service is configured, and
+    # this file contains no credential.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - DATA_DIR=/app/data
+      - HOME=/home/appuser
+      - WEB_CONCURRENCY=1
+    # Runs as the unprivileged user
+    # 1000:1000, the appuser the official
+    # image itself creates; no root phase.
+    # The upstream entrypoint starts as root
+    # only to chown the data folder and then
+    # drop to appuser with setpriv, which
+    # fails when the container already runs
+    # as uid 1000, so this package replaces
+    # it: the wrapper below does the same
+    # transient-file cleanup, replaces the
+    # well-known initial admin password on
+    # first start only (18 random bytes as
+    # 36 hex characters, mode 600, set with
+    # the upstream operator CLI before
+    # gunicorn starts, so the server never
+    # listens with the upstream credential),
+    # then execs the upstream server command
+    # unchanged. Deleting the
+    # .admin_password_set marker and
+    # restarting re-runs that step with a
+    # fresh generated password, which is
+    # also the recovery path if the admin
+    # password is lost. Everything written
+    # is inside /app/data, and the server
+    # listens on the unprivileged port 5000,
+    # so no root operation is needed. The
+    # app data folder must be writable by
+    # this user. No privileged mode, host
+    # networking, devices or Docker socket
+    # are used.
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /app/data
+        if [ ! -f /app/data/.admin_password_set ]; then
+          PW="$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          printf '%s\n' "$PW" > /app/data/initial-admin-password.txt
+          chmod 600 /app/data/initial-admin-password.txt
+          python backend/db/manage.py reset-password admin --password "$PW" > /dev/null
+          touch /app/data/.admin_password_set
+        fi
+        find /app/data -type f \( -name '*.lock' -o -name scheduler_trigger \) -delete 2>/dev/null || true
+        export HOME=/home/appuser USER=appuser LOGNAME=appuser
+        exec gunicorn backend.app:app
+    # Health probe of the upstream /health
+    # endpoint with curl (present in the
+    # image; the image's own healthcheck uses
+    # the same probe). Proxy variables are
+    # unset first so the probe always goes
+    # directly to loopback even if the host
+    # environment defines a proxy. The long
+    # start period covers first-start
+    # database creation and the heavy
+    # astronomy libraries loading.
+    healthcheck:
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; curl -fsS http://127.0.0.1:5000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    # Third-party API disclosure: no
+    # telemetry or analytics is sent to the
+    # MyAstroBoard project. The server sends
+    # your observing-site coordinates to
+    # Open-Meteo (Switzerland/EU) and 7Timer
+    # (China) for weather and seeing
+    # forecasts, loads OpenStreetMap map
+    # tiles (United Kingdom) through the
+    # server, and contacts astronomy and
+    # spaceflight data services (CelesTrak,
+    # NOAA, JPL, Minor Planet Center, CDS
+    # Strasbourg, The Space Devs and similar)
+    # plus GitHub for release checks; the
+    # browser may contact OpenStreetMap
+    # Nominatim when you click Use my
+    # location. Optional Web Push, MQTT/Home
+    # Assistant, AllSky and other connectors
+    # stay off until you configure them.
+    # Nothing is sent to this package's
+    # publisher.
+
+x-app-meta:
+  web:
+    port: 18993
+    protocol: http
